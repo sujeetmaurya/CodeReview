@@ -2127,6 +2127,29 @@ class TestSpringDIParsing:
         assert any("save" in t for t in targets), f"expected 'save' in targets, got {targets}"
         # receiver variable names must NOT appear as CALLS targets
         assert "orderRepository" not in targets
+
+    def test_value_annotation_emits_depends_on_config_edges(self):
+        """@Value fields emit DEPENDS_ON_CONFIG edges with the property key as target."""
+        config_edges = [e for e in self.edges if e.kind == "DEPENDS_ON_CONFIG"]
+        targets = {e.target for e in config_edges}
+        assert "config:payment.gateway.url" in targets
+        # Default-value syntax ${key:default} — only the key part is used
+        assert "config:payment.timeout.seconds" in targets
+
+    def test_value_annotation_resolution_metadata(self):
+        """DEPENDS_ON_CONFIG edges from @Value carry value_annotation resolution."""
+        config_edges = [e for e in self.edges if e.kind == "DEPENDS_ON_CONFIG"
+                        and e.extra.get("resolution") == "value_annotation"]
+        assert len(config_edges) >= 2
+        for e in config_edges:
+            assert e.extra.get("confidence") == 1.0
+
+    def test_configuration_properties_emits_depends_on_config_edge(self):
+        """@ConfigurationProperties(prefix=...) emits a DEPENDS_ON_CONFIG edge for the prefix."""
+        config_edges = [e for e in self.edges if e.kind == "DEPENDS_ON_CONFIG"
+                        and e.extra.get("resolution") == "configuration_properties"]
+        targets = {e.target for e in config_edges}
+        assert "config:app.kafka.*" in targets
         assert "notificationService" not in targets
 
     def test_java_receiver_stored_in_calls_extra(self):
@@ -2528,3 +2551,314 @@ class TestSQLParsing:
         targets = {e.target for e in imports}
         # active_orders view and archive procedure both reference orders/users
         assert "orders" in targets or "users" in targets
+
+
+class TestJavaMethodReferenceAndConstructorCalls:
+    """Tests for method_reference and object_creation_expression CALLS edges."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "SampleJava.java")
+
+    def test_constructor_call_in_switch_emits_calls_edge(self):
+        """new AuditProcessor() inside a switch arm must emit a CALLS edge."""
+        calls = [e for e in self.edges if e.kind == "CALLS"]
+        targets = {e.target for e in calls}
+        assert "AuditProcessor" in targets or any("AuditProcessor" in t for t in targets)
+
+    def test_multiple_constructors_in_switch_all_emitted(self):
+        """Each concrete type returned in switch arms must produce a CALLS edge."""
+        calls = [e for e in self.edges if e.kind == "CALLS"]
+        targets = {e.target for e in calls}
+        assert any("AuditProcessor" in t for t in targets)
+        assert any("BatchProcessor" in t for t in targets)
+
+    def test_method_reference_emits_calls_edge(self):
+        """auditProcessor::process must emit a CALLS edge with target 'process'."""
+        calls = [e for e in self.edges if e.kind == "CALLS"]
+        targets = {e.target for e in calls}
+        assert "process" in targets or any("process" in t for t in targets)
+
+    def test_method_reference_stores_receiver(self):
+        """CALLS edge from a method_reference must carry extra.receiver."""
+        ref_calls = [
+            e for e in self.edges
+            if e.kind == "CALLS" and e.extra.get("receiver") == "auditProcessor"
+        ]
+        assert len(ref_calls) >= 1
+
+
+class TestJavaHttpEndpointExtraction:
+    """Tests for HTTP Endpoint node and HANDLES edge extraction."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "SampleJava.java")
+
+    def test_get_mapping_creates_endpoint_node(self):
+        """@GetMapping('/orders') must produce an Endpoint node."""
+        endpoints = [n for n in self.nodes if n.kind == "Endpoint"]
+        paths = {n.extra.get("path") for n in endpoints}
+        assert "/orders" in paths
+
+    def test_post_mapping_creates_endpoint_node(self):
+        """@PostMapping('/orders') must produce an Endpoint node."""
+        endpoints = [n for n in self.nodes if n.kind == "Endpoint"]
+        paths = {n.extra.get("path") for n in endpoints}
+        assert "/orders" in paths
+
+    def test_endpoint_node_carries_http_method(self):
+        """Endpoint nodes must have http_method in extra."""
+        endpoints = [n for n in self.nodes if n.kind == "Endpoint"]
+        http_methods = {n.extra.get("http_method") for n in endpoints}
+        assert "GET" in http_methods
+        assert "POST" in http_methods
+
+    def test_handles_edge_links_handler_to_endpoint(self):
+        """A HANDLES edge must connect the Java method to the Endpoint node."""
+        handles = [e for e in self.edges if e.kind == "HANDLES"]
+        assert len(handles) >= 2
+        targets = {e.target for e in handles}
+        assert any("/orders" in t for t in targets)
+
+
+class TestYamlConfigParsing:
+    """Tests for YAML config file parsing into ConfigProperty nodes."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "application.yml")
+
+    def test_yaml_nodes_are_config_property_kind(self):
+        assert all(n.kind == "ConfigProperty" for n in self.nodes)
+
+    def test_nested_keys_are_flattened(self):
+        names = {n.name for n in self.nodes}
+        assert "spring.datasource.url" in names
+        assert "spring.kafka.bootstrapServers" in names
+
+    def test_deep_nested_key(self):
+        names = {n.name for n in self.nodes}
+        assert "app.payment.gatewayUrl" in names
+
+    def test_config_value_stored_in_extra(self):
+        url_node = next(
+            (n for n in self.nodes if n.name == "spring.datasource.url"), None
+        )
+        assert url_node is not None
+        assert "jdbc:postgresql" in url_node.extra.get("config_value", "")
+
+    def test_no_edges_emitted(self):
+        assert self.edges == []
+
+
+class TestPropertiesConfigParsing:
+    """Tests for .properties file parsing into ConfigProperty nodes."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "app.properties")
+
+    def test_properties_nodes_are_config_property_kind(self):
+        assert all(n.kind == "ConfigProperty" for n in self.nodes)
+
+    def test_all_keys_parsed(self):
+        names = {n.name for n in self.nodes}
+        assert "payment.gateway.url" in names
+        assert "payment.timeout.seconds" in names
+        assert "spring.datasource.url" in names
+        assert "app.kafka.topic" in names
+
+    def test_config_value_stored(self):
+        node = next((n for n in self.nodes if n.name == "app.kafka.topic"), None)
+        assert node is not None
+        assert node.extra.get("config_value") == "order.created"
+
+
+class TestBeanParameterInjection:
+    """@Bean method parameters should emit INJECTS edges so the Spring DI resolver
+    can map field receivers to their declared types."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "SpringDI.java")
+        self.injects = [e for e in self.edges if e.kind == "INJECTS"]
+
+    def test_bean_parameter_emits_injects_edge(self):
+        """notificationService(@Bean param OrderRepository) must create an INJECTS edge."""
+        targets = {e.target for e in self.injects}
+        assert "OrderRepository" in targets
+
+    def test_bean_parameter_injection_type_is_tagged(self):
+        edge = next(
+            (e for e in self.injects if e.extra.get("injection_type") == "bean_parameter"),
+            None,
+        )
+        assert edge is not None
+
+    def test_bean_parameter_field_name_stored(self):
+        edge = next(
+            (e for e in self.injects
+             if e.extra.get("injection_type") == "bean_parameter"
+             and e.extra.get("field_name") == "orderRepository"),
+            None,
+        )
+        assert edge is not None
+
+
+class TestWebFluxFunctionalRoutingPaths:
+    """route().GET("/path", handler::method) should create Endpoint nodes + HANDLES edges."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "SampleJava.java")
+        self.endpoints = [n for n in self.nodes if n.kind == "Endpoint"]
+        self.handles = [e for e in self.edges if e.kind == "HANDLES"]
+
+    def test_get_route_creates_endpoint_node(self):
+        paths = {n.extra.get("path") for n in self.endpoints}
+        assert "/items" in paths
+
+    def test_post_route_creates_endpoint_node(self):
+        methods = {n.extra.get("http_method") for n in self.endpoints}
+        assert "POST" in methods
+
+    def test_endpoint_name_includes_http_method_and_path(self):
+        names = {n.name for n in self.endpoints}
+        assert "GET /items" in names or "POST /items" in names
+
+    def test_handles_edge_links_router_method_to_endpoint(self):
+        targets = {e.target for e in self.handles}
+        assert any(t.startswith("http:") for t in targets)
+
+
+class TestConfigKeyNormalization:
+    """YAML kebab-case keys and @Value camelCase refs should resolve to the same name."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.yaml_nodes, _ = self.parser.parse_file(FIXTURES / "application.yml")
+        _, self.java_edges = self.parser.parse_file(FIXTURES / "SpringDI.java")
+        self.config_edges = [
+            e for e in self.java_edges if e.kind == "DEPENDS_ON_CONFIG"
+        ]
+
+    def test_yaml_kebab_key_is_normalized_to_camel(self):
+        """app.payment.gateway-url in YAML should become app.payment.gatewayUrl in graph."""
+        names = {n.name for n in self.yaml_nodes}
+        assert "app.payment.gatewayUrl" in names
+
+    def test_value_annotation_key_normalized(self):
+        """@Value("${payment.gateway.url}") target should be config:payment.gateway.url."""
+        targets = {e.target for e in self.config_edges}
+        assert any("payment.gateway" in t for t in targets)
+
+    def test_configuration_properties_prefix_normalized(self):
+        """@ConfigurationProperties(prefix="app.kafka") target should use normalized prefix."""
+        targets = {e.target for e in self.config_edges}
+        assert any("app.kafka" in t for t in targets)
+
+
+class TestEndpointBFSTraversal:
+    """traverse_graph from an Endpoint node should follow HANDLES edges to handler methods."""
+
+    def _build(self, tmp_path):
+        from code_review_graph.graph import GraphStore
+        from code_review_graph.incremental import full_build, get_db_path
+        import shutil
+
+        (tmp_path / ".git").mkdir()
+        shutil.copy(FIXTURES / "SampleJava.java", tmp_path / "SampleJava.java")
+        db_path = get_db_path(tmp_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        store = GraphStore(db_path)
+        full_build(tmp_path, store)
+        return store
+
+    def test_endpoint_node_exists_in_graph(self, tmp_path):
+        store = self._build(tmp_path)
+        cur = store._conn.cursor()
+        rows = cur.execute(
+            "SELECT name, qualified_name FROM nodes WHERE kind='Endpoint'"
+        ).fetchall()
+        names = {r[0] for r in rows}
+        assert "GET /orders" in names
+
+    def test_handles_edge_uses_http_prefix(self, tmp_path):
+        store = self._build(tmp_path)
+        cur = store._conn.cursor()
+        rows = cur.execute(
+            "SELECT target_qualified FROM edges WHERE kind='HANDLES'"
+        ).fetchall()
+        targets = {r[0] for r in rows}
+        assert "http:GET:/orders" in targets
+
+    def test_get_edges_by_endpoint_key_finds_handler(self, tmp_path):
+        store = self._build(tmp_path)
+        edges = store.get_edges_by_endpoint_key("http:GET:/orders")
+        assert len(edges) > 0
+        assert all(e.kind == "HANDLES" for e in edges)
+
+    def test_traverse_from_endpoint_reaches_handler_method(self, tmp_path):
+        from code_review_graph.tools.query import traverse_graph_func
+        self._build(tmp_path)
+        result = traverse_graph_func(
+            query="GET /orders",
+            depth=3,
+            repo_root=str(tmp_path),
+        )
+        names = {n["name"] for n in result.get("traversal", [])}
+        kinds = {n["kind"] for n in result.get("traversal", [])}
+        assert "Endpoint" in kinds
+        assert any("listOrders" in (n or "") for n in names)
+
+
+class TestConsumersOfPattern:
+    """query_graph consumers_of and traverse_graph must resolve config→Java edges."""
+
+    def _build(self, tmp_path):
+        from code_review_graph.graph import GraphStore
+        from code_review_graph.incremental import full_build, get_db_path
+        import shutil
+
+        (tmp_path / ".git").mkdir()
+        shutil.copy(FIXTURES / "SpringDI.java", tmp_path / "SpringDI.java")
+        shutil.copy(FIXTURES / "application.yml", tmp_path / "application.yml")
+        shutil.copy(FIXTURES / "app.properties", tmp_path / "app.properties")
+        db_path = get_db_path(tmp_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        store = GraphStore(db_path)
+        full_build(tmp_path, store)
+        return store
+
+    def test_get_edges_by_config_key_returns_depends_on_config(self, tmp_path):
+        store = self._build(tmp_path)
+        edges = store.get_edges_by_config_key("payment.gateway.url")
+        assert len(edges) > 0
+        assert all(e.kind == "DEPENDS_ON_CONFIG" for e in edges)
+
+    def test_consumers_of_finds_java_class_reading_config(self, tmp_path):
+        from code_review_graph.tools.query import query_graph
+        store = self._build(tmp_path)
+        result = query_graph(
+            pattern="consumers_of",
+            target="payment.gateway.url",
+            repo_root=str(tmp_path),
+        )
+        assert result.get("status") == "ok"
+        names = {r.get("name") for r in result.get("results", [])}
+        assert any("PaymentService" in (n or "") for n in names)
+
+    def test_traverse_graph_from_config_node_reaches_consumers(self, tmp_path):
+        from code_review_graph.tools.query import traverse_graph_func
+        self._build(tmp_path)
+        result = traverse_graph_func(
+            query="payment.gateway.url",
+            depth=3,
+            repo_root=str(tmp_path),
+        )
+        kinds = {n["kind"] for n in result.get("traversal", [])}
+        names = {n["name"] for n in result.get("traversal", [])}
+        # BFS from the ConfigProperty should reach the Java class that reads it
+        assert "ConfigProperty" in kinds
+        assert any("PaymentService" in (n or "") for n in names)

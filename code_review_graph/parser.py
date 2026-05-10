@@ -142,6 +142,10 @@ EXTENSION_TO_LANGUAGE: dict[str, str] = {
     ".v": "verilog",
     ".vh": "verilog",
     ".sql": "sql",
+    # Config files — parsed with custom regex-based extractors (no tree-sitter grammar)
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".properties": "properties",
 }
 
 # Shebang interpreter → language mapping for extension-less Unix scripts.
@@ -357,7 +361,7 @@ _CALL_TYPES: dict[str, list[str]] = {
     "tsx": ["call_expression", "new_expression"],
     "go": ["call_expression"],
     "rust": ["call_expression", "macro_invocation"],
-    "java": ["method_invocation", "object_creation_expression"],
+    "java": ["method_invocation", "object_creation_expression", "method_reference"],
     "c": ["call_expression"],
     "cpp": ["call_expression"],
     "csharp": ["invocation_expression", "object_creation_expression"],
@@ -480,6 +484,39 @@ _TEMPORAL_METHOD_ANNOTATIONS = frozenset({
 
 # Kafka consumer annotations (annotation-based pattern)
 _KAFKA_LISTENER_ANNOTATIONS = frozenset({"KafkaListener", "KafkaHandler"})
+
+# WebFlux fluent router HTTP verb method names
+_WEBFLUX_HTTP_VERBS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
+
+
+def _normalize_config_key(key: str) -> str:
+    """Normalize a Spring config key to camelCase for relaxed-binding matching.
+
+    Spring accepts kebab-case (task-queue), camelCase (taskQueue), and
+    SCREAMING_SNAKE (TASK_QUEUE) interchangeably. Normalise to camelCase
+    so that YAML keys and @Value keys resolve to the same node name.
+    """
+    parts = key.split(".")
+    normalized = []
+    for part in parts:
+        # Convert kebab-case and SCREAMING_SNAKE segments to camelCase
+        if "-" in part or "_" in part:
+            tokens = re.split(r"[-_]", part)
+            part = tokens[0].lower() + "".join(t.capitalize() for t in tokens[1:])
+        else:
+            part = part[0].lower() + part[1:] if part else part
+        normalized.append(part)
+    return ".".join(normalized)
+
+# Spring MVC / WebFlux annotation → HTTP method mapping
+_HTTP_MAPPING_ANNOTATIONS: dict[str, str] = {
+    "GetMapping": "GET",
+    "PostMapping": "POST",
+    "PutMapping": "PUT",
+    "DeleteMapping": "DELETE",
+    "PatchMapping": "PATCH",
+    "RequestMapping": "ANY",
+}
 
 # Kafka consumer field types (reactive / imperative)
 _KAFKA_CONSUMER_TYPES = frozenset({
@@ -934,6 +971,12 @@ class CodeParser:
         # regex fallback for CREATE PROCEDURE (unsupported by the grammar).
         if language == "sql":
             return self._parse_sql(path, source)
+
+        # YAML / .properties: regex-based config key extraction.
+        if language == "yaml":
+            return self._parse_yaml_config(path, source)
+        if language == "properties":
+            return self._parse_properties_config(path, source)
 
         parser = self._get_parser(language)
         if not parser:
@@ -2026,6 +2069,136 @@ class CodeParser:
                 ))
 
         return nodes, edges
+
+    def _parse_yaml_config(
+        self, path: Path, source: bytes,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Extract leaf config keys from a YAML file as config_property nodes.
+
+        Flattens nested YAML into dotted paths (e.g. ``app.kafka.topic``).
+        Only scalar leaf values are indexed; list items use a numeric suffix.
+        Skips anchor/alias lines and comment-only lines.
+        """
+        nodes: list[NodeInfo] = []
+        file_path_str = str(path)
+
+        try:
+            text = source.decode("utf-8", errors="replace")
+        except Exception:
+            return [], []
+
+        # Simple line-based flattening — avoids a PyYAML dependency and handles
+        # the common Spring Boot application.yml structure accurately.
+        stack: list[tuple[int, str]] = []  # (indent, key_prefix)
+        list_counters: dict[str, int] = {}
+
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            stripped = raw_line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(stripped)
+
+            # Pop stack entries whose indent >= current
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+
+            if stripped.startswith("- "):
+                # List item: use parent key with numeric index
+                parent_prefix = stack[-1][1] if stack else ""
+                counter = list_counters.get(parent_prefix, 0)
+                list_counters[parent_prefix] = counter + 1
+                value_part = stripped[2:].strip()
+                if value_part and not value_part.endswith(":"):
+                    key = f"{parent_prefix}[{counter}]" if parent_prefix else f"[{counter}]"
+                    _qn = f"config:{key}"
+                    nodes.append(NodeInfo(
+                        kind="ConfigProperty",
+                        name=key,
+                        file_path=file_path_str,
+                        line_start=lineno,
+                        line_end=lineno,
+                        language="yaml",
+                        parent_name=None,
+                        extra={"config_value": value_part, "source_file": path.name},
+                    ))
+                continue
+
+            if ":" in stripped:
+                colon_pos = stripped.index(":")
+                key_part = stripped[:colon_pos].strip()
+                value_part = stripped[colon_pos + 1:].strip()
+
+                parent_prefix = stack[-1][1] if stack else ""
+                full_key = f"{parent_prefix}.{key_part}" if parent_prefix else key_part
+                full_key = full_key.lstrip(".")
+
+                if value_part and not value_part.startswith("#"):
+                    # Scalar leaf — store both raw and normalised key
+                    norm_key = _normalize_config_key(full_key)
+                    nodes.append(NodeInfo(
+                        kind="ConfigProperty",
+                        name=norm_key,
+                        file_path=file_path_str,
+                        line_start=lineno,
+                        line_end=lineno,
+                        language="yaml",
+                        parent_name=None,
+                        extra={
+                            "config_value": value_part,
+                            "source_file": path.name,
+                            "raw_key": full_key,
+                        },
+                    ))
+                else:
+                    # Mapping key — push onto stack
+                    stack.append((indent, full_key))
+
+        return nodes, []
+
+    def _parse_properties_config(
+        self, path: Path, source: bytes,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Extract key=value pairs from a Java .properties file as config_property nodes."""
+        nodes: list[NodeInfo] = []
+        file_path_str = str(path)
+
+        try:
+            text = source.decode("utf-8", errors="replace")
+        except Exception:
+            return [], []
+
+        continuation = ""
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("!"):
+                continuation = ""
+                continue
+            if continuation:
+                line = continuation + line
+                continuation = ""
+            if line.endswith("\\"):
+                continuation = line[:-1].rstrip()
+                continue
+            # Split on first = or :
+            for sep in ("=", ":"):
+                if sep in line:
+                    key, _, value = line.partition(sep)
+                    key = key.strip()
+                    value = value.strip()
+                    if key:
+                        nodes.append(NodeInfo(
+                            kind="ConfigProperty",
+                            name=key,
+                            file_path=file_path_str,
+                            line_start=lineno,
+                            line_end=lineno,
+                            language="properties",
+                            parent_name=None,
+                            extra={"config_value": value, "source_file": path.name},
+                        ))
+                    break
+
+        return nodes, []
 
     def _walk_sql_tree(
         self,
@@ -3969,6 +4142,93 @@ class CodeParser:
                         extra=extra,
                     ))
 
+    def _emit_spring_config_edges(
+        self,
+        class_node,
+        class_name: str,
+        class_annotations: list[str],
+        file_path: str,
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Emit DEPENDS_ON_CONFIG edges for Spring config injection points.
+
+        Handles two patterns:
+        - @Value("${property.key}") on fields — one edge per property key
+        - @ConfigurationProperties(prefix="...") on the class — one edge per prefix
+        """
+        qualified_source = self._qualify(class_name, file_path, None)
+
+        # Class-level @ConfigurationProperties
+        if "ConfigurationProperties" in class_annotations:
+            for node in class_node.children:
+                if node.type != "modifiers":
+                    continue
+                for mod in node.children:
+                    if mod.type != "annotation":
+                        continue
+                    ann_name = ""
+                    for sub in mod.children:
+                        if sub.type == "identifier":
+                            ann_name = sub.text.decode("utf-8", errors="replace")
+                            break
+                    if ann_name != "ConfigurationProperties":
+                        continue
+                    prefix = ""
+                    for sub in mod.children:
+                        if sub.type == "annotation_argument_list":
+                            raw = sub.text.decode("utf-8", errors="replace")
+                            m = re.search(r'prefix\s*=\s*"([^"]+)"', raw)
+                            if m:
+                                prefix = m.group(1)
+                            else:
+                                m2 = re.search(r'"([^"]+)"', raw)
+                                if m2:
+                                    prefix = m2.group(1)
+                    if prefix:
+                        edges.append(EdgeInfo(
+                            kind="DEPENDS_ON_CONFIG",
+                            source=qualified_source,
+                            target=f"config:{_normalize_config_key(prefix)}.*",
+                            file_path=file_path,
+                            line=class_node.start_point[0] + 1,
+                            extra={"resolution": "configuration_properties", "confidence": 1.0},
+                        ))
+
+        # Field-level @Value("${property.key}")
+        for node in class_node.children:
+            if node.type != "class_body":
+                continue
+            for member in node.children:
+                if member.type != "field_declaration":
+                    continue
+                for child in member.children:
+                    if child.type != "modifiers":
+                        continue
+                    for mod in child.children:
+                        if mod.type != "annotation":
+                            continue
+                        ann_name = ""
+                        ann_value = ""
+                        for sub in mod.children:
+                            if sub.type == "identifier":
+                                ann_name = sub.text.decode("utf-8", errors="replace")
+                            elif sub.type == "annotation_argument_list":
+                                ann_value = sub.text.decode("utf-8", errors="replace")
+                        if ann_name != "Value":
+                            continue
+                        m = re.search(r'\$\{([^}]+)\}', ann_value)
+                        if not m:
+                            continue
+                        prop_key = m.group(1).split(":")[0].strip()
+                        edges.append(EdgeInfo(
+                            kind="DEPENDS_ON_CONFIG",
+                            source=qualified_source,
+                            target=f"config:{_normalize_config_key(prop_key)}",
+                            file_path=file_path,
+                            line=member.start_point[0] + 1,
+                            extra={"resolution": "value_annotation", "confidence": 1.0},
+                        ))
+
     def _emit_temporal_stub_fields(
         self,
         class_node,
@@ -4056,6 +4316,130 @@ class CodeParser:
                                 if raw:
                                     topics.append(raw)
         return topics
+
+    @staticmethod
+    def _get_http_annotation_path(annotation_node) -> Optional[str]:
+        """Extract the path string from a Spring HTTP mapping annotation argument.
+
+        Handles @GetMapping("/path"), @RequestMapping(value="/path"),
+        and @RequestMapping(path="/path") variants.
+        """
+        for child in annotation_node.children:
+            if child.type != "annotation_argument_list":
+                continue
+            # Single string argument: @GetMapping("/path")
+            for item in child.children:
+                if item.type == "string_literal":
+                    raw = item.text.decode("utf-8", errors="replace").strip('"').strip("'")
+                    if raw:
+                        return raw
+            # Named argument: @RequestMapping(value = "/path") or path = "/path"
+            for pair in child.children:
+                if pair.type != "element_value_pair":
+                    continue
+                key_node = next((c for c in pair.children if c.type == "identifier"), None)
+                if key_node is None:
+                    continue
+                if key_node.text.decode("utf-8", errors="replace") not in ("value", "path"):
+                    continue
+                for val in pair.children:
+                    if val.type == "string_literal":
+                        raw = val.text.decode("utf-8", errors="replace").strip('"').strip("'")
+                        if raw:
+                            return raw
+        return None
+
+    def _emit_http_endpoint_nodes_and_edges(
+        self,
+        method_node,
+        method_name: str,
+        class_name: Optional[str],
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Emit Endpoint nodes and HANDLES edges for Spring HTTP mapping annotations."""
+        qualified_source = self._qualify(method_name, file_path, class_name)
+
+        for child in method_node.children:
+            if child.type != "modifiers":
+                continue
+            for mod in child.children:
+                if mod.type not in ("annotation", "marker_annotation"):
+                    continue
+                ann_name: Optional[str] = None
+                for sub in mod.children:
+                    if sub.type == "identifier":
+                        ann_name = sub.text.decode("utf-8", errors="replace")
+                        break
+                if ann_name not in _HTTP_MAPPING_ANNOTATIONS:
+                    continue
+                http_method = _HTTP_MAPPING_ANNOTATIONS[ann_name]
+                path = self._get_http_annotation_path(mod) or ""
+                endpoint_qn = f"http:{http_method}:{path}" if path else f"http:{http_method}:?"
+                nodes.append(NodeInfo(
+                    kind="Endpoint",
+                    name=f"{http_method} {path}" if path else f"{http_method} ?",
+                    file_path=file_path,
+                    line_start=method_node.start_point[0] + 1,
+                    line_end=method_node.start_point[0] + 1,
+                    language="java",
+                    parent_name=class_name,
+                    extra={"http_method": http_method, "path": path},
+                ))
+                edges.append(EdgeInfo(
+                    kind="HANDLES",
+                    source=qualified_source,
+                    target=endpoint_qn,
+                    file_path=file_path,
+                    line=method_node.start_point[0] + 1,
+                    extra={"http_method": http_method, "path": path},
+                ))
+
+    def _emit_bean_parameter_injections(
+        self,
+        method_node,
+        method_name: str,
+        class_name: Optional[str],
+        file_path: str,
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Emit INJECTS edges for formal parameters of a @Bean factory method.
+
+        Spring instantiates @Bean method parameters from the application context,
+        making them equivalent to constructor-injected dependencies. The spring
+        resolver uses these edges to resolve method-reference receivers like
+        handler::method to their declared type.
+        """
+        qualified_source = self._qualify(
+            class_name, file_path, None
+        ) if class_name else file_path
+
+        for child in method_node.children:
+            if child.type != "formal_parameters":
+                continue
+            for param in child.children:
+                if param.type != "formal_parameter":
+                    continue
+                param_type: Optional[str] = None
+                param_name: Optional[str] = None
+                for sub in param.children:
+                    if sub.type == "type_identifier" and param_type is None:
+                        param_type = sub.text.decode("utf-8", errors="replace")
+                    elif sub.type == "identifier":
+                        param_name = sub.text.decode("utf-8", errors="replace")
+                if param_type:
+                    extra: dict = {"injection_type": "bean_parameter"}
+                    if param_name:
+                        extra["field_name"] = param_name
+                    edges.append(EdgeInfo(
+                        kind="INJECTS",
+                        source=qualified_source,
+                        target=param_type,
+                        file_path=file_path,
+                        line=param.start_point[0] + 1,
+                        extra=extra,
+                    ))
 
     def _emit_kafka_edges_from_class(
         self,
@@ -4281,6 +4665,10 @@ class CodeParser:
             self._emit_spring_injections(
                 child, name, class_annotations, language, file_path, edges,
             )
+            # Config: emit DEPENDS_ON_CONFIG edges for @Value / @ConfigurationProperties
+            self._emit_spring_config_edges(
+                child, name, class_annotations, file_path, edges,
+            )
             # Temporal: emit TEMPORAL_STUB edges for activity/workflow stub fields
             self._emit_temporal_stub_fields(child, name, file_path, edges)
             # Kafka: emit CONSUMES/PRODUCES edges for Kafka field declarations
@@ -4362,6 +4750,8 @@ class CodeParser:
 
         # Java: detect Temporal method-level annotations and Kafka listeners
         method_extra: dict = {}
+        if deco_list:
+            method_extra["decorators"] = deco_list
         if language == "java" and deco_list:
             temporal_method_annots = [
                 a for a in deco_list if a in _TEMPORAL_METHOD_ANNOTATIONS
@@ -4371,6 +4761,14 @@ class CodeParser:
             if any(a.split("(")[0] in _KAFKA_LISTENER_ANNOTATIONS for a in deco_list):
                 method_extra["kafka_listener"] = True
                 self._emit_kafka_edges_from_method(
+                    child, name, enclosing_class, file_path, edges,
+                )
+            if any(a.split("(")[0] in _HTTP_MAPPING_ANNOTATIONS for a in deco_list):
+                self._emit_http_endpoint_nodes_and_edges(
+                    child, name, enclosing_class, file_path, nodes, edges,
+                )
+            if any(a.split("(")[0] == "Bean" for a in deco_list):
+                self._emit_bean_parameter_injections(
                     child, name, enclosing_class, file_path, edges,
                 )
 
@@ -4615,8 +5013,8 @@ class CodeParser:
             else:
                 caller = file_path
 
-            # Java method_invocation: extract actual method name and receiver
-            # separately so the Spring DI resolver can rewrite the target.
+            # Java method_invocation / method_reference: extract method name and
+            # receiver separately so the Spring DI resolver can rewrite the target.
             call_extra: dict = {}
             if language == "java" and child.type == "method_invocation":
                 method_name, receiver = self._get_java_method_and_receiver(child)
@@ -4624,6 +5022,41 @@ class CodeParser:
                     call_name = method_name
                 if receiver:
                     call_extra["receiver"] = receiver
+            elif language == "java" and child.type == "method_reference":
+                identifiers = [c for c in child.children if c.type == "identifier"]
+                if len(identifiers) >= 2:
+                    call_extra["receiver"] = identifiers[0].text.decode("utf-8", errors="replace")
+
+            # WebFlux functional routing: route().GET("/path", handler::method)
+            # Emit an Endpoint node + HANDLES edge when a Java method_invocation
+            # named GET/POST/etc. has a string-literal first argument starting "/".
+            if (
+                language == "java"
+                and child.type == "method_invocation"
+                and call_name in _WEBFLUX_HTTP_VERBS
+            ):
+                path = self._get_webflux_route_path(child)
+                if path and enclosing_func:
+                    http_method = call_name
+                    endpoint_qn = f"http:{http_method}:{path}"
+                    nodes.append(NodeInfo(
+                        kind="Endpoint",
+                        name=f"{http_method} {path}",
+                        file_path=file_path,
+                        line_start=child.start_point[0] + 1,
+                        line_end=child.start_point[0] + 1,
+                        language="java",
+                        parent_name=enclosing_class,
+                        extra={"http_method": http_method, "path": path},
+                    ))
+                    edges.append(EdgeInfo(
+                        kind="HANDLES",
+                        source=caller,
+                        target=endpoint_qn,
+                        file_path=file_path,
+                        line=child.start_point[0] + 1,
+                        extra={"http_method": http_method, "path": path},
+                    ))
 
             # When a receiver is present, skip scope-based resolution: the method
             # lives on the receiver's type, not in the current file's scope.
@@ -4645,6 +5078,26 @@ class CodeParser:
             ))
 
         return False
+
+    @staticmethod
+    def _get_webflux_route_path(node) -> Optional[str]:
+        """Extract the path string from a WebFlux fluent .GET("/path", ...) call.
+
+        Returns the path string if the first argument in the argument_list is a
+        string literal starting with "/", otherwise None.
+        """
+        for child in node.children:
+            if child.type != "argument_list":
+                continue
+            for item in child.children:
+                if item.type == "string_literal":
+                    raw = item.text.decode("utf-8", errors="replace").strip('"').strip("'")
+                    if raw.startswith("/"):
+                        return raw
+                # Skip non-string tokens like "(" and ","
+                if item.type not in ("(", ")", ","):
+                    break
+        return None
 
     @staticmethod
     def _get_java_method_and_receiver(node) -> tuple[Optional[str], Optional[str]]:
@@ -6381,6 +6834,41 @@ class CodeParser:
         if node.type == "instance_expression":
             for child in node.children:
                 if child.type in ("type_identifier", "identifier"):
+                    return child.text.decode("utf-8", errors="replace")
+            return None
+
+        # Java: method_reference (handler::process) — return method name.
+        # The receiver (first identifier) is captured in _extract_calls via
+        # call_extra["receiver"] so the Spring DI resolver can rewrite the target.
+        if language == "java" and node.type == "method_reference":
+            identifiers = [c for c in node.children if c.type == "identifier"]
+            if len(identifiers) >= 2:
+                return identifiers[-1].text.decode("utf-8", errors="replace")
+            if identifiers:
+                return identifiers[0].text.decode("utf-8", errors="replace")
+            return None
+
+        # Java: chained method_invocation (route().GET("/path", ...)) — the first
+        # child is the receiver expression (another method_invocation), so the actual
+        # method name is the identifier child that follows it.
+        if language == "java" and node.type == "method_invocation":
+            if first.type not in ("identifier", "simple_identifier"):
+                # Skip past the receiver and find the method name identifier
+                found_receiver = False
+                for child in node.children:
+                    if not found_receiver:
+                        if child.type not in (".", ):
+                            found_receiver = True
+                        continue
+                    if child.type == "identifier":
+                        return child.text.decode("utf-8", errors="replace")
+                return None
+
+        # Java: object_creation_expression (new TrialAutomation(...)) — the
+        # first child is the `new` keyword; the type name is the type_identifier.
+        if language == "java" and node.type == "object_creation_expression":
+            for child in node.children:
+                if child.type == "type_identifier":
                     return child.text.decode("utf-8", errors="replace")
             return None
 
