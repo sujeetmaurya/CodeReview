@@ -1,25 +1,26 @@
 name: nextjs
-url: https://github.com/tirth8205/code-review-graph
+url: https://github.com/vercel/next.js
 commit: HEAD
-language: python
-size_category: medium
+language: typescript
+size_category: large
 
 test_commits:
-  - sha: 528801f841e519567ef54d6e52e9b9831d162e1b
-    description: "feat: add multi-platform MCP server installation support"
-    changed_files: 3
-  - sha: 84bde35459c52e1e0c4b25c6c4799743021e0fc7
-    description: "feat: add Google Antigravity platform support for MCP install"
-    changed_files: 2
+  - sha: d81d5ab7dfbd003bd6b26390b75ee93d43729020
+    description: "Proof of concept: task eviction after snapshot for turbo-tasks-backend (#91790)"
+    changed_files: 34
+  - sha: d86e19772824281969a6a619e7d91be43663f91d
+    description: "Support configuring a default instant validation level (#93301)"
+    changed_files: 266
 
 entry_points:
-  - "code_review_graph/cli.py::cli"
-  - "code_review_graph/main.py::main"
+  - "packages/next/src/server/next-server.ts::NextNodeServer"
+  - "packages/next/src/server/base-server.ts::Server"
+  - "packages/next/src/client/app-bootstrap.ts::appBootstrap"
 
 search_queries:
-  - query: "GraphStore nodes"
-    expected: "code_review_graph/graph.py::GraphStore"
-  - query: "parse AST"
-    expected: "code_review_graph/parser.py::CodeParser"
-  - query: "full build"
-    expected: "code_review_graph/incremental.py::full_build"
+  - query: "NextNodeServer"
+    expected: "packages/next/src/server/next-server.ts::NextNodeServer"
+  - query: "appBootstrap hydrate"
+    expected: "packages/next/src/client/app-bootstrap.ts::appBootstrap"
+  - query: "getRSCModuleInformation"
+    expected: "packages/next/src/build/analysis/get-page-static-info.ts::getRSCModuleInformation"
